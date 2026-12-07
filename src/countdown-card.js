@@ -31,6 +31,37 @@ const recurrenceLabel = (evt) => {
 };
 
 /** Normalize icon config to a bare MDI name when possible (keeps custom prefixes). */
+// Calendar rows count down to the next matching event of a calendar entity.
+const CAL_REFRESH_MS = 15 * 60000;
+const CAL_HORIZON_DAYS = 400;
+const pad2 = (n) => String(n).padStart(2, '0');
+const localDate = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+// First event that has not started yet and whose title contains `match`
+// (case-insensitive). All-day events still count on their own day.
+const nextCalendarDate = (events, match, now) => {
+  const needle = (match || '').trim().toLowerCase();
+  const today = localDate(now);
+  let best = null;
+  for (const ev of events || []) {
+    if (needle && !String(ev.summary || '').toLowerCase().includes(needle)) continue;
+    const s = ev.start || {};
+    let at, date;
+    if (s.date) {
+      if (s.date < today) continue;
+      const [y, m, d] = s.date.split('-').map(Number);
+      at = new Date(y, m - 1, d);
+      date = s.date;
+    } else if (s.dateTime) {
+      at = new Date(s.dateTime);
+      if (isNaN(at) || at < now) continue;
+      date = `${localDate(at)} ${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+    } else continue;
+    if (!best || at < best.at) best = { at, date };
+  }
+  return best ? best.date : null;
+};
+
 const normalizeIcon = (icon) => {
   if (!icon || typeof icon !== 'string') return 'calendar';
   const trimmed = icon.trim();
@@ -66,11 +97,14 @@ const FormMixin = (Base) => class extends Base {
     this._formHour = '';
     this._formMinute = '';
     this._formWaze = '';
+    this._formCalendar = '';
+    this._formMatch = '';
     this._emojiOpen = false;
   }
 
   _loadEventIntoForm(e) {
-    const parts = e.date.split(' ');
+    // Calendar rows may have no date of their own.
+    const parts = (e.date || localDate(new Date())).split(' ');
     const [y, m, d] = parts[0].split('-').map(Number);
     this._formName = e.name;
     this._formIcon = normalizeIcon(e.icon);
@@ -91,6 +125,8 @@ const FormMixin = (Base) => class extends Base {
       this._formMinute = '';
     }
     this._formWaze = e.waze_entity || '';
+    this._formCalendar = e.calendar_entity || '';
+    this._formMatch = e.match || '';
     this._calView = 'days';
     this._emojiOpen = false;
   }
@@ -103,6 +139,19 @@ const FormMixin = (Base) => class extends Base {
     const dateStr = hasTime
       ? `${this._calY}-${mm}-${dd} ${String(this._formHour).padStart(2,'0')}:${String(this._formMinute).padStart(2,'0')}`
       : `${this._calY}-${mm}-${dd}`;
+    const calendar = (this._formCalendar || '').trim();
+    if (calendar) {
+      const evt = {
+        name: this._formName.trim(),
+        calendar_entity: calendar,
+        icon: normalizeIcon(this._formIcon),
+        color: this._formColor,
+        type: this._formType,
+      };
+      if ((this._formMatch || '').trim()) evt.match = this._formMatch.trim();
+      if (this._formWaze && this._formWaze.trim()) evt.waze_entity = this._formWaze.trim();
+      return evt;
+    }
     const evt = {
       name: this._formName.trim(),
       date: dateStr,
@@ -259,6 +308,26 @@ const FormMixin = (Base) => class extends Base {
         `)}
       </div>
 
+      <div class="fl">Calendar <span style="font-weight:400;opacity:.6">(optional)</span></div>
+      <div class="tr">
+        <ha-icon icon="mdi:calendar-sync" style="--mdc-icon-size:20px;color:var(--t2,var(--secondary-text-color,#888));margin-right:4px"></ha-icon>
+        <input type="text" class="ni" placeholder="calendar.home"
+               .value=${this._formCalendar || ''}
+               @input=${(e) => { this._formCalendar = e.target.value; }}>
+        ${this._formCalendar ? html`
+          <button class="time-clear" aria-label="Clear" @click=${() => { this._formCalendar = ''; }}>✕</button>
+        ` : ''}
+      </div>
+      ${this._formCalendar ? html`
+        <div class="tr" style="margin-top:8px">
+          <input type="text" class="ni" placeholder="Only events whose title contains… (optional)"
+                 aria-label="Match event title"
+                 .value=${this._formMatch || ''}
+                 @input=${(e) => { this._formMatch = e.target.value; }}>
+        </div>
+      ` : ''}
+
+      ${this._formCalendar ? nothing : html`
       <div class="fl">Pick a date</div>
       <div class="cal">
         ${this._calView === 'years' ? this._renderYearPicker()
@@ -279,6 +348,7 @@ const FormMixin = (Base) => class extends Base {
           <button class="time-clear" aria-label="Clear time" @click=${() => { this._formHour = ''; this._formMinute = ''; }}>✕</button>
         ` : ''}
       </div>
+      `}
 
       <div class="fl">Pick a color</div>
       <div class="colr">
@@ -290,6 +360,7 @@ const FormMixin = (Base) => class extends Base {
         `)}
       </div>
 
+      ${this._formCalendar ? nothing : html`
       <div class="fl">Repeat</div>
       <div class="tg tg-wrap">
         ${['never','daily','weekly','monthly','yearly'].map(v => html`
@@ -307,6 +378,7 @@ const FormMixin = (Base) => class extends Base {
           <span>${REC_UNITS[this._formRecurring]}${parseInt(this._formInterval, 10) > 1 ? 's' : ''}</span>
         </div>
       ` : ''}
+      `}
 
       <div class="fl">Waze Travel Time <span style="font-weight:400;opacity:.6">(optional)</span></div>
       <div class="tr">
@@ -553,12 +625,14 @@ class CountdownCard extends FormMixin(LitElement) {
       _emojiOpen: { state: true },
       _formHour: { state: true }, _formMinute: { state: true },
       _formWaze: { state: true },
+      _formCalendar: { state: true }, _formMatch: { state: true },
     };
   }
 
   constructor() {
     super();
     this._formats = this._loadFormats();
+    this._calendars = {};
     this._showForm = false;
     this._editIdx = -1;
     this._resetForm();
@@ -600,16 +674,49 @@ class CountdownCard extends FormMixin(LitElement) {
       cfg.card_id = `cc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     }
     this.config = cfg;
+    this._refreshCalendars();
   }
 
   set hass(h) {
     const old = this._hass;
     this._hass = h;
-    if (!old) { this.requestUpdate(); return; }
+    if (!old) { this._refreshCalendars(); this.requestUpdate(); return; }
+    // A calendar entity's state changes when its next event does.
+    this._refreshCalendars(this._calendarIds().filter(id => old.states[id] !== h.states[id]));
     // Re-render promptly when a referenced Waze entity changes.
     const ents = (this.config?.events || []).map(e => e.waze_entity).filter(Boolean);
     for (const id of ents) {
       if (old.states[id] !== h.states[id]) { this.requestUpdate(); break; }
+    }
+  }
+
+  // ── Calendar source ─────────────────────────────────────────────
+  _calendarIds() {
+    return [...new Set((this.config?.events || []).map(e => e.calendar_entity).filter(Boolean))];
+  }
+
+  // Fetch stale calendars, plus any in `force`. One request per calendar,
+  // shared by every row that uses it.
+  _refreshCalendars(force = []) {
+    if (!this._hass?.callApi) return;
+    const now = Date.now();
+    for (const id of this._calendarIds()) {
+      const c = this._calendars[id];
+      if (c?.pending) continue;
+      if (c && now - c.at < CAL_REFRESH_MS && !force.includes(id)) continue;
+      this._calendars[id] = { ...(c || { events: [] }), pending: true, at: c?.at || 0 };
+      const start = new Date(); start.setHours(0, 0, 0, 0);
+      const end = new Date(start.getTime() + CAL_HORIZON_DAYS * MS_PER_DAY);
+      this._hass.callApi('GET', `calendars/${id}?start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`)
+        .then(events => ({ events: Array.isArray(events) ? events : [] }))
+        .catch(err => {
+          console.warn(`countdown-card: could not read ${id}`, err);
+          return { events: this._calendars[id]?.events || [] };
+        })
+        .then(({ events }) => {
+          this._calendars[id] = { events, at: Date.now(), pending: false };
+          this.requestUpdate();
+        });
     }
   }
 
@@ -632,7 +739,7 @@ class CountdownCard extends FormMixin(LitElement) {
   connectedCallback() {
     super.connectedCallback();
     this._tick = Date.now();
-    this._timer = setInterval(() => { this._tick = Date.now(); }, 15000);
+    this._timer = setInterval(() => { this._tick = Date.now(); this._refreshCalendars(); }, 15000);
   }
 
   disconnectedCallback() {
@@ -641,8 +748,15 @@ class CountdownCard extends FormMixin(LitElement) {
   }
 
   // ── All events ──────────────────────────────────────────────────
+  // Calendar rows without an upcoming matching event get no date and are
+  // left out until one appears.
   _allEvents() {
-    return (this.config.events || []).map((e, i) => ({ ...e, _idx: i }));
+    const now = new Date();
+    return (this.config.events || []).map((e, i) => {
+      if (!e.calendar_entity) return { ...e, _idx: i };
+      const events = this._calendars?.[e.calendar_entity]?.events;
+      return { ...e, _idx: i, date: nextCalendarDate(events, e.match, now) || '', recurring: false, interval: undefined };
+    });
   }
 
   // ── Process events ──────────────────────────────────────────────
@@ -785,7 +899,11 @@ class CountdownCard extends FormMixin(LitElement) {
   // ── Format cycling ──────────────────────────────────────────────
   _FORMATS = ['days', 'weeks', 'months', 'years', 'ym', 'detail'];
 
-  _evtKey(e) { return `${this.config?.card_id || ''}|${e.name}|${e.date}`; }
+  // Calendar rows move to a new date after every event, so key them by source.
+  _evtKey(e) {
+    const anchor = e.calendar_entity ? `${e.calendar_entity}|${e.match || ''}` : e.date;
+    return `${this.config?.card_id || ''}|${e.name}|${anchor}`;
+  }
 
   _loadFormats() {
     try { return JSON.parse(localStorage.getItem('countdown-card-formats') || '{}'); }
@@ -1281,6 +1399,7 @@ class CountdownCardEditor extends FormMixin(LitElement) {
       _emojiOpen: { state: true },
       _formHour: { state: true }, _formMinute: { state: true },
       _formWaze: { state: true },
+      _formCalendar: { state: true }, _formMatch: { state: true },
     };
   }
 
@@ -1463,7 +1582,7 @@ class CountdownCardEditor extends FormMixin(LitElement) {
               <div class="ei-dot" style="background:${ev.color || PRESET_COLORS[0]}"></div>
               <div class="einf">
                 <span class="en">${ev.name}</span>
-                <span class="edt">${ev.date}${ev.recurring ? ` · ${recurrenceLabel(ev)}` : ''}${ev.type && ev.type !== 'event' ? ` · ${ev.type}` : ''}</span>
+                <span class="edt">${ev.calendar_entity ? `${ev.calendar_entity}${ev.match ? ` · “${ev.match}”` : ''}` : ev.date}${ev.recurring ? ` · ${recurrenceLabel(ev)}` : ''}${ev.type && ev.type !== 'event' ? ` · ${ev.type}` : ''}</span>
               </div>
               <div class="ea">
                 <button class="ib" aria-label="Move up" @click=${() => this._move(i, -1)} ?disabled=${i === 0}>▲</button>

@@ -162,9 +162,29 @@ events:
 | `color` | string | auto | Color as hex (e.g. `#C62828`) |
 | `recurring` | string | `false` | `daily`, `weekly`, `monthly`, or `yearly` |
 | `interval` | number | `1` | Repeat every N periods, e.g. `recurring: weekly` + `interval: 2` = every other week. The first occurrence is `date` |
+| `waze_entity` | string | — | Waze Travel Time sensor entity (e.g. `sensor.waze_home_to_work`) |
+| `calendar_entity` | string | — | Take the date from a Home Assistant calendar instead of `date` (see below) |
+| `match` | string | — | With `calendar_entity`, only use events whose title contains this text (case-insensitive) |
 
 Monthly and yearly events use the last day of the target month if it does not contain the original day (e.g. January 31 repeats on February 28 in a non-leap year).
-| `waze_entity` | string | — | Waze Travel Time sensor entity (e.g. `sensor.waze_home_to_work`) |
+
+### Calendar events
+
+A row can count down to the next event in a Home Assistant calendar instead of a fixed date:
+
+```yaml
+- name: Garbage Collection
+  calendar_entity: calendar.home
+  match: Garbage   # optional, matches the event title
+  icon: delete
+  color: "#2E7D32"
+```
+
+- The row shows the next matching event that has not started yet; all-day events count until the end of their day
+- Once it passes, the row moves on to the following one. Recurrence comes from the calendar, so `date`, `recurring` and `interval` are ignored
+- The row is hidden while the calendar has no matching event in the next year
+- The calendar is read when the card loads, when the calendar changes, and every 15 minutes
+- In the form editor, fill in **Calendar** to switch a row to this mode
 
 ### Date format tokens
 
