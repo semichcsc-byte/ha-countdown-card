@@ -22,11 +22,11 @@ This is **not** a direct copy. The codebase is written entirely from scratch for
 - **Add events directly from the card** — tap the + button, no need to edit YAML
 - **Edit & delete** — tap any event to modify or remove it
 - **Synced across devices** — events are saved to the dashboard config, visible on all devices
-- **Recurring events** — daily, weekly, monthly, or yearly
+- **Recurring events** — daily, weekly, monthly, or yearly, with an optional interval (e.g. every 2 weeks)
 - **Visual editor** — full GUI editor in HA edit mode (calendar picker, icon picker, color picker)
 - **Year/month picker** — navigate the calendar quickly
 - **Upcoming/Past sections** — clear visual separation
-- **Material Design icons** — uses `mdi:` icons, consistent with HA
+- **Material Design icons** — any `mdi:` icon from the [MDI library](https://pictogrammers.com/library/mdi/), with presets and a searchable Home Assistant picker (or free-text entry when the picker is unavailable)
 - **"X years ago" display** — recurring events show years elapsed (e.g. "36 years ago" for birthdays)
 - **Time support** — countdown to a specific hour (e.g. "7h 25m left")
 - **Row styles** — solid (vibrant), soft (subtle tint), or minimal (accent bar only)
@@ -116,6 +116,12 @@ events:
     icon: home
     color: "#6A1B9A"
     recurring: monthly
+  - name: Garbage Collection
+    date: "2026-04-06"
+    icon: delete
+    color: "#2E7D32"
+    recurring: weekly
+    interval: 2
   - name: Friday Lunch
     date: "2026-04-10 12:00"
     icon: food
@@ -152,9 +158,12 @@ events:
 |--------|------|---------|-------------|
 | `name` | string | required | Event name |
 | `date` | string | required | Date in `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` format |
-| `icon` | string | `calendar` | Material Design icon name (without `mdi:` prefix) |
+| `icon` | string | `calendar` | Any [Material Design Icon](https://pictogrammers.com/library/mdi/) name (with or without `mdi:` prefix). The visual editor includes presets and a searchable picker, with a free-text fallback. |
 | `color` | string | auto | Color as hex (e.g. `#C62828`) |
 | `recurring` | string | `false` | `daily`, `weekly`, `monthly`, or `yearly` |
+| `interval` | number | `1` | Repeat every N periods, e.g. `recurring: weekly` + `interval: 2` = every other week. The first occurrence is `date` |
+
+Monthly and yearly events use the last day of the target month if it does not contain the original day (e.g. January 31 repeats on February 28 in a non-leap year).
 | `waze_entity` | string | — | Waze Travel Time sensor entity (e.g. `sensor.waze_home_to_work`) |
 
 ### Date format tokens
@@ -306,6 +315,7 @@ cd ha-countdown-card
 npm install
 npm run build       # build once
 npm run watch       # rebuild on changes
+node --test        # run the regression tests
 ```
 
 The compiled card will be at `dist/countdown-card.js` (includes both countdown and timer cards).
