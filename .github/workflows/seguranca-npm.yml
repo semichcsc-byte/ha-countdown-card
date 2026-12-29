@@ -1,0 +1,257 @@
+# Correções de segurança npm automáticas, para as pastas em .github/seguranca-npm/config.json.
+# - Todas as segundas (e à mão): `npm audit fix` e overrides para o que ele não resolve.
+#   Se a verificação da pasta passar, abre um PR e faz merge; se falhar, deixa o PR aberto.
+# - Nos PRs de segurança do Dependabot (grupo seguranca-npm): verifica e faz merge.
+# Os merges usam o GITHUB_TOKEN, que não dispara outros workflows: nada é publicado
+# aqui; a correção sai com o próximo push normal.
+# Quem corre `npm ci` não tem permissões de escrita; quem escreve não corre código das dependências.
+name: Segurança npm
+
+on:
+  schedule:
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/package.json'
+      - '**/package-lock.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seguranca-npm-${{ github.event.pull_request.number || 'corrigir' }}
+  cancel-in-progress: false
+
+jobs:
+  pastas:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' && contains(github.head_ref, 'seguranca-npm'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matriz: ${{ steps.matriz.outputs.matriz }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: matriz
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$PR" ]; then
+            gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json files -q '.files[].path' > "$RUNNER_TEMP/alterados.txt"
+          else
+            : > "$RUNNER_TEMP/alterados.txt"
+          fi
+          node -e '
+            const fs = require("fs");
+            const { pastas } = JSON.parse(fs.readFileSync(".github/seguranca-npm/config.json", "utf8"));
+            const alterados = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+            const toca = (dir) => alterados.some((f) => /(^|\/)package(-lock)?\.json$/.test(f) && (dir === "." ? !f.includes("/") : f.startsWith(dir + "/") && !f.slice(dir.length + 1).includes("/")));
+            const escolhidas = pastas
+              .filter((p) => !alterados.length || toca(p.dir))
+              .map((p) => ({ dir: p.dir, node: p.node || "22", slug: p.dir === "." ? "raiz" : p.dir.replace(/[^A-Za-z0-9._-]+/g, "-") }));
+            console.log("matriz=" + JSON.stringify(escolhidas));
+          ' "$RUNNER_TEMP/alterados.txt" >> "$GITHUB_OUTPUT"
+
+  corrigir:
+    needs: pastas
+    if: needs.pastas.outputs.matriz != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pasta: ${{ fromJSON(needs.pastas.outputs.matriz) }}
+    name: ${{ github.event_name == 'pull_request' && 'verificar' || 'corrigir' }} (${{ matrix.pasta.dir }})
+    env:
+      PASTA: ${{ matrix.pasta.dir }}
+      SLUG: ${{ matrix.pasta.slug }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.pasta.node }}
+
+      - name: Corrigir
+        id: corrigir
+        if: github.event_name != 'pull_request'
+        run: |
+          node .github/seguranca-npm/corrigir.mjs "$PASTA" "$RUNNER_TEMP/resumo.json"
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const linhas = [`### ${r.pasta}: ${r.antes} → ${r.depois} vulnerabilidades`, ...r.alteracoes.map((a) => `- ${a}`)];
+            for (const [nome, motivo] of Object.entries(r.porResolver)) {
+              linhas.push(`- ⚠️ ${nome}: ${motivo}`);
+              console.log(`::warning title=Por resolver em ${r.pasta}::${nome}: ${motivo.replace(/\n/g, " ")}`);
+            }
+            require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, linhas.join("\n") + "\n");
+          ' "$RUNNER_TEMP/resumo.json"
+          if git diff --quiet -- "$PASTA/package.json" "$PASTA/package-lock.json"; then
+            echo "alterado=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "alterado=true" >> "$GITHUB_OUTPUT"
+            mkdir -p "$RUNNER_TEMP/correcao/$SLUG"
+            cp "$RUNNER_TEMP/resumo.json" "$RUNNER_TEMP/correcao/$SLUG/"
+            git diff --binary -- "$PASTA/package.json" "$PASTA/package-lock.json" > "$RUNNER_TEMP/correcao/$SLUG/alteracoes.patch"
+          fi
+
+      # Enviada antes da verificação, que corre código das dependências e não lhe deve poder mexer.
+      - name: Guardar correção
+        if: steps.corrigir.outputs.alterado == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: correcao-${{ matrix.pasta.slug }}
+          path: ${{ runner.temp }}/correcao/
+          retention-days: 7
+
+      - name: Verificar
+        id: verificar
+        if: github.event_name == 'pull_request' || steps.corrigir.outputs.alterado == 'true'
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        run: node .github/seguranca-npm/verificar.mjs "$PASTA"
+
+      - name: Registar verificação
+        if: steps.corrigir.outputs.alterado == 'true'
+        env:
+          VERIFICADO: ${{ steps.verificar.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/verificacao/$SLUG"
+          echo "$VERIFICADO" > "$RUNNER_TEMP/verificacao/$SLUG/verificado"
+
+      - if: steps.corrigir.outputs.alterado == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verificacao-${{ matrix.pasta.slug }}
+          path: ${{ runner.temp }}/verificacao/
+          retention-days: 7
+
+  publicar:
+    needs: corrigir
+    if: >-
+      always() && github.event_name != 'pull_request' && needs.corrigir.result != 'skipped' &&
+      (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # merge-multiple junta tudo em correcoes/<slug>/, haja uma ou várias pastas alteradas.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: correcao-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/correcoes
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verificacao-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/correcoes
+
+      - name: Abrir PRs e fazer merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # O schedule corre sempre no ramo por omissão; o workflow_dispatch só publica a partir dele.
+          BASE: ${{ github.ref_name }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          shopt -s nullglob
+          estado=0
+          node -e '
+            const { pastas } = JSON.parse(require("fs").readFileSync(".github/seguranca-npm/config.json", "utf8"));
+            for (const p of pastas) console.log((p.dir === "." ? "raiz" : p.dir.replace(/[^A-Za-z0-9._-]+/g, "-")) + "\t" + p.dir);
+          ' > "$RUNNER_TEMP/pastas.tsv"
+          for d in "$RUNNER_TEMP"/correcoes/*/; do
+            slug=$(basename "$d")
+            pasta=$(awk -F '\t' -v s="$slug" '$1 == s { print $2 }' "$RUNNER_TEMP/pastas.tsv")
+            if [ -z "$pasta" ] || [ ! -f "$d/alteracoes.patch" ]; then
+              echo "::error::Correção desconhecida ou incompleta: $slug"
+              estado=1
+              continue
+            fi
+            verificado=$(cat "$d/verificado" 2>/dev/null || echo false)
+            ramo="auto/seguranca-npm/$slug"
+            if [ "$pasta" = "." ]; then permitidos=$'package-lock.json\npackage.json'; else permitidos="$pasta/package-lock.json"$'\n'"$pasta/package.json"; fi
+            node -e '
+              const fs = require("fs");
+              const [resumo, verificado] = [JSON.parse(fs.readFileSync(process.argv[1], "utf8")), process.argv[2] === "true"];
+              const linhas = [
+                `Correção automática das vulnerabilidades npm em \`${resumo.pasta}\`: ${resumo.antes} → ${resumo.depois}.`,
+                "",
+                ...(resumo.alteracoes.length ? resumo.alteracoes.map((a) => `- ${a}`) : ["- Só \`npm audit fix\` e sincronização do lockfile."]),
+              ];
+              const pendentes = Object.entries(resumo.porResolver);
+              if (pendentes.length) linhas.push("", "Por resolver:", ...pendentes.map(([n, m]) => `- ${n}: ${m}`));
+              linhas.push("", verificado
+                ? "A verificação da pasta passou (`npm ci` e os comandos em `.github/seguranca-npm/config.json`)."
+                : "⚠️ **A verificação da pasta falhou** — este PR fica aberto para revisão manual. Ver o log do workflow Segurança npm.");
+              fs.writeFileSync(process.env.RUNNER_TEMP + "/corpo.md", linhas.join("\n") + "\n");
+            ' "$d/resumo.json" "$verificado"
+
+            git checkout -q -B "$ramo" "origin/$BASE"
+            if ! git apply --index "$d/alteracoes.patch"; then
+              echo "::error::A correção de $pasta já não se aplica sobre $BASE; volta a correr o workflow."
+              git reset -q --hard
+              estado=1
+              continue
+            fi
+            if [ -n "$(git diff --cached --name-only | sort | comm -23 - <(printf '%s\n' "$permitidos" | sort))" ]; then
+              echo "::error::A correção de $pasta mexe em ficheiros fora do package.json e package-lock.json; recusada."
+              git reset -q --hard
+              estado=1
+              continue
+            fi
+            git commit -q -m "Corrige vulnerabilidades npm em $pasta"
+            git push -q --force origin "$ramo"
+
+            titulo="Corrige vulnerabilidades npm em $pasta"
+            pr=$(gh pr list --head "$ramo" --state open --json number -q '.[0].number')
+            if [ -z "$pr" ]; then
+              gh pr create --base "$BASE" --head "$ramo" --title "$titulo" --body-file "$RUNNER_TEMP/corpo.md"
+            else
+              gh pr edit "$pr" --body-file "$RUNNER_TEMP/corpo.md"
+            fi
+
+            if [ "$verificado" = "true" ]; then
+              gh pr merge "$ramo" --merge --delete-branch
+            else
+              echo "::error::A verificação de $pasta falhou; o PR fica aberto."
+              estado=1
+            fi
+          done
+          exit $estado
+
+  fundir-dependabot:
+    needs: corrigir
+    if: github.event_name == 'pull_request' && needs.corrigir.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fazer merge do PR do Dependabot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --merge --match-head-commit "$HEAD_SHA"

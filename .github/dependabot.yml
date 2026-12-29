@@ -1,0 +1,16 @@
+# Dependabot: só correções de segurança, todas num único PR por ecossistema.
+# open-pull-requests-limit: 0 desliga os PRs de atualização normal; as correções
+# de segurança continuam a ser abertas, agrupadas em «seguranca-<ecossistema>».
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories:
+      - "/"
+    schedule:
+      interval: weekly
+      timezone: Europe/Lisbon
+    open-pull-requests-limit: 0
+    groups:
+      seguranca-npm:
+        applies-to: security-updates
+        patterns: ["*"]

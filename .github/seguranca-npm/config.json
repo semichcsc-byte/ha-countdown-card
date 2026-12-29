@@ -1,0 +1,10 @@
+{
+  "pastas": [
+    {
+      "dir": ".",
+      "verificar": [
+        "npm run build"
+      ]
+    }
+  ]
+}
