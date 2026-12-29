@@ -222,7 +222,11 @@ for (let ronda = 0; ronda < RONDAS; ronda++) {
       porResolver.set(nome, resultado.erro);
       continue;
     }
-    const sinc = sincronizarLock();
+    let sinc = sincronizarLock();
+    // Na primeira vez que o package.json ganha "overrides", o npm só os aplica numa segunda passagem.
+    const persiste = () => instaladas(JSON.parse(readFileSync(ficheiroLock, 'utf8')), nome).some((i) => vulneravel(i.versao, advisories));
+    if (sinc.ok && persiste()) sinc = sincronizarLock();
+    if (sinc.ok && persiste()) sinc = { ok: false, erro: 'o npm manteve a versão vulnerável apesar do override' };
     if (!sinc.ok) {
       repor(estado);
       porResolver.set(nome, `o npm recusou a alteração: ${sinc.erro}`);
